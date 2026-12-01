@@ -13,3 +13,15 @@ properties:
   codes:
     type: array
     required: true
+  deadzone-threshold:
+    type: int
+    default: 0
+    description: Net motion counts needed to start BLE cursor movement (0 disables)
+  deadzone-window-ms:
+    type: int
+    default: 100
+    description: Maximum duration of a signed motion accumulation window
+  deadzone-active-ms:
+    type: int
+    default: 200
+    description: Time after qualifying net motion before the deadzone rearms

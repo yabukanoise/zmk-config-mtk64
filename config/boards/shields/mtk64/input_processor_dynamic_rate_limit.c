@@ -26,6 +26,7 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/keymap.h>
+#include "trackball_deadzone.h"
 
 #define MAX_CODES 2
 
@@ -99,11 +100,17 @@ static void check_and_restore_ble_interval(void) {
 
 struct dynamic_rrl_config {
   uint8_t type;
+  uint32_t deadzone_threshold;
+  uint32_t deadzone_window_ms;
+  uint32_t deadzone_active_ms;
   size_t codes_len;
   uint16_t codes[];
 };
 
 struct dynamic_rrl_data {
+  struct k_spinlock motion_lock;
+  struct trackball_deadzone deadzone;
+  int32_t frame_delta[MAX_CODES];
   int16_t rmds[MAX_CODES];
   bool syncs[MAX_CODES];
   int64_t last_rpt_us; /* 2軸統合フレームタイマー (マイクロ秒) */
@@ -114,13 +121,17 @@ struct dynamic_rrl_data {
 
 static void reset_pipeline_data(struct dynamic_rrl_data *data) {
   int64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
+  k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
+  trackball_deadzone_reset(&data->deadzone);
   for (int i = 0; i < MAX_CODES; i++) {
+    data->frame_delta[i] = 0;
     data->rmds[i] = 0;
     data->syncs[i] = false;
   }
   data->last_rpt_us = now_us;
   data->frame_active = false;
   data->report_ready = false;
+  k_spin_unlock(&data->motion_lock, key);
 }
 
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
@@ -172,6 +183,8 @@ static bool dynamic_rrl_before_send(struct zmk_hid_mouse_report_body *report,
     return false;
   }
 
+  /* 同じロックでX/Yの加算と吸い出しを保護する。 */
+  k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
   /* アキュムレートされている移動量を締めてセット (Fetch & Clear) */
   report->d_x = data->rmds[0];
   report->d_y = data->rmds[1];
@@ -185,7 +198,45 @@ static bool dynamic_rrl_before_send(struct zmk_hid_mouse_report_body *report,
     data->last_rpt_us = k_ticks_to_us_floor64(k_uptime_ticks());
   }
 
+  k_spin_unlock(&data->motion_lock, key);
   return has_motion;
+}
+
+/* BLEのX/Yを1フレーム単位で判定し、許可した移動だけを送信用に加算する。 */
+static bool filter_ble_frame(const struct dynamic_rrl_config *cfg,
+                             struct dynamic_rrl_data *data,
+                             struct input_event *event, int code_idx) {
+  const int64_t now_ms = k_uptime_get();
+  const bool precision_mode = zmk_keymap_layer_active(1);
+  k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
+  data->frame_delta[code_idx] = CLAMP((int64_t)data->frame_delta[code_idx] + event->value,
+                                     INT16_MIN, INT16_MAX);
+  if (!event->sync) {
+    k_spin_unlock(&data->motion_lock, key);
+    return false;
+  }
+
+  const int32_t dx = data->frame_delta[0];
+  const int32_t dy = data->frame_delta[1];
+  data->frame_delta[0] = 0;
+  data->frame_delta[1] = 0;
+
+  /* 精密モードでは従来通り1カウントから反応する。 */
+  bool allow;
+  if (precision_mode) {
+    trackball_deadzone_reset(&data->deadzone);
+    allow = true;
+  } else {
+    allow = trackball_deadzone_allow(&data->deadzone, dx, dy, now_ms,
+                                    cfg->deadzone_threshold, cfg->deadzone_window_ms,
+                                    cfg->deadzone_active_ms);
+  }
+  if (allow) {
+    data->rmds[0] = CLAMP((int32_t)data->rmds[0] + dx, INT16_MIN, INT16_MAX);
+    data->rmds[1] = CLAMP((int32_t)data->rmds[1] + dy, INT16_MIN, INT16_MAX);
+  }
+  k_spin_unlock(&data->motion_lock, key);
+  return allow && (dx != 0 || dy != 0);
 }
 #endif
 
@@ -193,9 +244,11 @@ static bool dynamic_rrl_before_send(struct zmk_hid_mouse_report_body *report,
 /* 【レートリミット処理】USB 1000Hz Frame Gating / BLE 送信前処理ハンドシェイク
  */
 /* ========================================================================= */
-static int process_rate_limit(struct dynamic_rrl_data *data,
+static int process_rate_limit(const struct dynamic_rrl_config *cfg,
+                              struct dynamic_rrl_data *data,
                               struct input_event *event, int code_idx,
                               uint32_t usb_delay_ms, uint32_t ble_delay_ms) {
+  ARG_UNUSED(cfg);
   ARG_UNUSED(usb_delay_ms);
   ARG_UNUSED(ble_delay_ms);
 
@@ -209,25 +262,38 @@ static int process_rate_limit(struct dynamic_rrl_data *data,
   /* =========================================================================
    */
   if (data->transport == ZMK_TRANSPORT_BLE) {
-    /* アイドル放置後の 60Hz 落ち込みを防止し、操作再開時に即座に 7.5ms (133Hz) へ復帰要求 */
+    if (cfg->deadzone_threshold != 0) {
+      const bool send_frame = filter_ble_frame(cfg, data, event, code_idx);
+      event->value = 0;
+      event->sync = false;
+      if (!send_frame) {
+        return ZMK_INPUT_PROC_STOP;
+      }
+    } else {
+      /* Deadzone無効の構成は従来の加算方式を維持する。 */
+      k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
+      data->rmds[code_idx] =
+          CLAMP((int64_t)data->rmds[code_idx] + event->value, INT16_MIN, INT16_MAX);
+      data->syncs[code_idx] |= orig_sync;
+      k_spin_unlock(&data->motion_lock, key);
+      event->value = 0;
+      event->sync = false;
+    }
+    /* 許可された移動でBLE接続間隔を復帰させる。 */
     check_and_restore_ble_interval();
-
-    /* 移動量をアキュムレータに加算 (1カウントも失わない) */
-    data->rmds[code_idx] =
-        CLAMP(data->rmds[code_idx] + event->value, INT16_MIN, INT16_MAX);
-    data->syncs[code_idx] |= orig_sync;
-    event->value = 0;
-    event->sync = false;
 
     /* フレーム末尾 (sync) で送信判定:
      * 7.5ms スロット内のバースト送信 (285Hz)
      * を防ぎ、1スロット1レポートに同期させる */
     if (orig_sync) {
       int64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
-      int64_t elapsed_us = now_us - data->last_rpt_us;
+      k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
+      int64_t last_rpt_us = data->last_rpt_us;
+      k_spin_unlock(&data->motion_lock, key);
+      int64_t elapsed_us = now_us - last_rpt_us;
       int64_t guard_us = (int64_t)CONFIG_ZMK_TRACKBALL_REPORT_INTERVAL_BLE_US;
 
-      if (elapsed_us >= guard_us || data->last_rpt_us == 0) {
+      if (elapsed_us >= guard_us || last_rpt_us == 0) {
         /* 前回の送信から 7.0ms 以上経過 (次スロットの送出タイミング):
          * 即時キック */
         k_work_cancel_delayable(&ble_flush_work);
@@ -318,10 +384,18 @@ static int dynamic_rrl_handle_event(const struct device *dev,
 
   for (int i = 0; i < cfg->codes_len; i++) {
     if (cfg->codes[i] == event->code) {
-      return process_rate_limit(data, event, i, usb_delay_ms, ble_delay_ms);
+      return process_rate_limit(cfg, data, event, i, usb_delay_ms, ble_delay_ms);
     }
   }
 
+  /* スクロール等は抑制しない。カーソルの判定状態だけを初期化する。 */
+  if (cfg->deadzone_threshold && event->sync) {
+    k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
+    trackball_deadzone_reset(&data->deadzone);
+    data->frame_delta[0] = 0;
+    data->frame_delta[1] = 0;
+    k_spin_unlock(&data->motion_lock, key);
+  }
   return ZMK_INPUT_PROC_CONTINUE;
 }
 
@@ -357,6 +431,9 @@ static int dynamic_rrl_init(const struct device *dev) {
                "Codes length > MAX_CODES");                                    \
   static struct dynamic_rrl_data dynamic_rrl_data_##n = {};                    \
   static struct dynamic_rrl_config dynamic_rrl_config_##n = {                  \
+      .deadzone_threshold = DT_INST_PROP_OR(n, deadzone_threshold, 0), \
+      .deadzone_window_ms = DT_INST_PROP_OR(n, deadzone_window_ms, 100), \
+      .deadzone_active_ms = DT_INST_PROP_OR(n, deadzone_active_ms, 200), \
       .type = DT_INST_PROP_OR(n, type, INPUT_EV_REL),                          \
       .codes_len = DT_INST_PROP_LEN(n, codes),                                 \
       .codes = DT_INST_PROP(n, codes),                                         \
