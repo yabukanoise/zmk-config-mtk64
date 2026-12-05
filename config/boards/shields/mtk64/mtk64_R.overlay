@@ -61,5 +61,5 @@
 &zip_dynamic_rate_limit {
     deadzone-threshold = <10>;
     deadzone-window-ms = <100>;
-    deadzone-active-ms = <200>;
+    deadzone-active-ms = <100>;
 };
