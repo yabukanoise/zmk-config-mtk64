@@ -59,7 +59,7 @@
 
 /* BLEカーソル移動の振動抑制。0に設定すると無効。 */
 &zip_dynamic_rate_limit {
-    deadzone-threshold = <5>;
+    deadzone-threshold = <10>;
     deadzone-window-ms = <100>;
     deadzone-active-ms = <200>;
 };
