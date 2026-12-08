@@ -17,6 +17,29 @@ static inline void trackball_deadzone_reset(struct trackball_deadzone *gate) {
     *gate = (struct trackball_deadzone){0};
 }
 
+/* Scale the baseline threshold by the configured CPI, rounding to nearest.
+ * Zero threshold disables the gate; zero reference CPI keeps a fixed threshold.
+ */
+static inline uint32_t trackball_deadzone_scaled_threshold(uint32_t base_threshold,
+                                                          uint32_t reference_cpi,
+                                                          uint16_t current_cpi) {
+    if (!base_threshold) {
+        return 0;
+    }
+    if (!reference_cpi || !current_cpi) {
+        return base_threshold;
+    }
+    uint64_t scaled = ((uint64_t)base_threshold * current_cpi + reference_cpi / 2U) /
+                      reference_cpi;
+    if (scaled < 1U) {
+        return 1U;
+    }
+    if (scaled > INT16_MAX) {
+        return INT16_MAX;
+    }
+    return (uint32_t)scaled;
+}
+
 /* Return true to forward the current complete XY frame, not the discarded history. */
 static inline bool trackball_deadzone_allow(struct trackball_deadzone *gate,
                                             int32_t dx, int32_t dy, int64_t now_ms,

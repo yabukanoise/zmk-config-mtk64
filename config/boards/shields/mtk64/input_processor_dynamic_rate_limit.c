@@ -27,6 +27,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/keymap.h>
 #include "trackball_deadzone.h"
+#include "paw32xx_cpi_changed.h"
 
 #define MAX_CODES 2
 
@@ -101,6 +102,7 @@ static void check_and_restore_ble_interval(void) {
 struct dynamic_rrl_config {
   uint8_t type;
   uint32_t deadzone_threshold;
+  uint32_t deadzone_reference_cpi;
   uint32_t deadzone_window_ms;
   uint32_t deadzone_active_ms;
   size_t codes_len;
@@ -110,6 +112,7 @@ struct dynamic_rrl_config {
 struct dynamic_rrl_data {
   struct k_spinlock motion_lock;
   struct trackball_deadzone deadzone;
+  uint16_t deadzone_last_cpi;
   int32_t frame_delta[MAX_CODES];
   int16_t rmds[MAX_CODES];
   bool syncs[MAX_CODES];
@@ -123,6 +126,7 @@ static void reset_pipeline_data(struct dynamic_rrl_data *data) {
   int64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
   k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
   trackball_deadzone_reset(&data->deadzone);
+  data->deadzone_last_cpi = 0;
   for (int i = 0; i < MAX_CODES; i++) {
     data->frame_delta[i] = 0;
     data->rmds[i] = 0;
@@ -208,7 +212,18 @@ static bool filter_ble_frame(const struct dynamic_rrl_config *cfg,
                              struct input_event *event, int code_idx) {
   const int64_t now_ms = k_uptime_get();
   const bool precision_mode = zmk_keymap_layer_active(1);
+  const uint16_t current_cpi = cfg->deadzone_reference_cpi
+                                   ? zmk_paw32xx_cpi_get_current() : 0;
+  const uint32_t threshold = trackball_deadzone_scaled_threshold(
+      cfg->deadzone_threshold, cfg->deadzone_reference_cpi, current_cpi);
   k_spinlock_key_t key = k_spin_lock(&data->motion_lock);
+  /* Do not mix counts collected at different CPI settings. */
+  if (data->deadzone_last_cpi != current_cpi) {
+    trackball_deadzone_reset(&data->deadzone);
+    data->frame_delta[0] = 0;
+    data->frame_delta[1] = 0;
+    data->deadzone_last_cpi = current_cpi;
+  }
   data->frame_delta[code_idx] = CLAMP((int64_t)data->frame_delta[code_idx] + event->value,
                                      INT16_MIN, INT16_MAX);
   if (!event->sync) {
@@ -228,7 +243,7 @@ static bool filter_ble_frame(const struct dynamic_rrl_config *cfg,
     allow = true;
   } else {
     allow = trackball_deadzone_allow(&data->deadzone, dx, dy, now_ms,
-                                    cfg->deadzone_threshold, cfg->deadzone_window_ms,
+                                    threshold, cfg->deadzone_window_ms,
                                     cfg->deadzone_active_ms);
   }
   if (allow) {
@@ -432,6 +447,7 @@ static int dynamic_rrl_init(const struct device *dev) {
   static struct dynamic_rrl_data dynamic_rrl_data_##n = {};                    \
   static struct dynamic_rrl_config dynamic_rrl_config_##n = {                  \
       .deadzone_threshold = DT_INST_PROP_OR(n, deadzone_threshold, 0), \
+      .deadzone_reference_cpi = DT_INST_PROP_OR(n, deadzone_reference_cpi, 0), \
       .deadzone_window_ms = DT_INST_PROP_OR(n, deadzone_window_ms, 100), \
       .deadzone_active_ms = DT_INST_PROP_OR(n, deadzone_active_ms, 200), \
       .type = DT_INST_PROP_OR(n, type, INPUT_EV_REL),                          \

@@ -187,6 +187,15 @@
             cmd = <1>;
         };
 
+        // Set CPI to the reference value without resetting other settings.
+        cpi_reset: cpi_reset {
+            compatible = "zmk,behavior-paw32xx-cpi";
+            #binding-cells = <0>;
+            display-name = "CPI Reset (1600)";
+            cmd = <2>;
+            val = <1600>;
+        };
+
         aml_tog: aml_tog {
             compatible = "zmk,behavior-aml";
             #binding-cells = <0>;

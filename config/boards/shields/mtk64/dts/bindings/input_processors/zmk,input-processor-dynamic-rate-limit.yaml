@@ -17,6 +17,10 @@ properties:
     type: int
     default: 0
     description: Net motion counts needed to start BLE cursor movement (0 disables)
+  deadzone-reference-cpi:
+    type: int
+    default: 0
+    description: CPI at which deadzone-threshold applies (0 keeps a fixed threshold)
   deadzone-window-ms:
     type: int
     default: 100
