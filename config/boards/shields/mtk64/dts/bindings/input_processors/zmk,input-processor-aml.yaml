@@ -13,9 +13,3 @@ properties:
     required: false
     default: 0
     description: Time in milliseconds that must pass after the last keystroke before the layer can be toggled
-
-  excluded-positions:
-    type: array
-    required: false
-    default: []
-    description: Array of key positions that will NOT trigger layer deactivation when pressed

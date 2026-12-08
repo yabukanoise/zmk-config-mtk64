@@ -21,14 +21,13 @@ static bool g_aml_enabled = true; // デフォルトは有効
 
 struct aml_config {
     int16_t require_prior_idle_ms;
-    const uint16_t *excluded_positions;
-    size_t num_positions;
 };
 
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 
 #include <zmk/keymap.h>
 #include <zmk/behavior.h>
+#include <string.h>
 #include <zmk/events/position_state_changed.h>
 #include <zmk/events/keycode_state_changed.h>
 #include <zmk/events/layer_state_changed.h>
@@ -54,20 +53,21 @@ struct aml_data {
 /* Static Work Queue Items */
 static struct k_work_delayable layer_disable_works[MAX_LAYERS];
 
-/* Position Search */
-static bool position_is_excluded(const struct aml_config *config, uint32_t position) {
-    if (!config->excluded_positions || !config->num_positions) {
+/* Read the live AML binding, including changes made by ZMK Studio. */
+static bool position_is_mouse_button(zmk_keymap_layer_id_t layer, uint32_t position) {
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(mkp), okay)
+    if (position > UINT16_MAX) {
         return false;
     }
-
-    const uint16_t *end = config->excluded_positions + config->num_positions;
-    for (const uint16_t *pos = config->excluded_positions; pos < end; pos++) {
-        if (*pos == position) {
-            return true;
-        }
-    }
-
+    const struct zmk_behavior_binding *binding =
+        zmk_keymap_get_layer_binding_at_idx(layer, (uint16_t)position);
+    return binding != NULL && binding->behavior_dev != NULL &&
+           strcmp(binding->behavior_dev, DEVICE_DT_NAME(DT_NODELABEL(mkp))) == 0;
+#else
+    ARG_UNUSED(layer);
+    ARG_UNUSED(position);
     return false;
+#endif
 }
 
 /* Timing Check */
@@ -177,13 +177,11 @@ static int handle_position_state_changed(const struct device *dev, const zmk_eve
         return ret;
     }
 
-    const struct aml_config *cfg = dev->config;
-
-    if (data->state.is_active && cfg->excluded_positions && cfg->num_positions > 0) {
-        if (!position_is_excluded(cfg, ev->position)) {
-            LOG_DBG("Position not excluded, deactivating AML layer");
-            update_layer_state(&data->state, false);
-        }
+    /* Keep AML active only for direct mouse-button bindings on the AML layer. */
+    if (data->state.is_active &&
+        !position_is_mouse_button(data->state.toggle_layer, ev->position)) {
+        LOG_DBG("Non-mouse key pressed, deactivating AML layer");
+        update_layer_state(&data->state, false);
     }
 
     k_mutex_unlock(&data->lock);
@@ -303,16 +301,13 @@ static const struct zmk_input_processor_driver_api aml_driver_api = {
 };
 
 /* Event Listeners Conditions */
-#define NEEDS_POSITION_HANDLERS(n, ...) DT_INST_PROP_HAS_IDX(n, excluded_positions, 0)
 #define NEEDS_KEYCODE_HANDLERS(n, ...) (DT_INST_PROP_OR(n, require_prior_idle_ms, 0) > 0)
 
 /* Event Handlers Registration */
 ZMK_LISTENER(processor_aml, handle_event_dispatcher);
 ZMK_SUBSCRIPTION(processor_aml, zmk_layer_state_changed);
 
-#if DT_INST_FOREACH_STATUS_OKAY_VARGS(NEEDS_POSITION_HANDLERS, ||)
 ZMK_SUBSCRIPTION(processor_aml, zmk_position_state_changed);
-#endif
 
 #if DT_INST_FOREACH_STATUS_OKAY_VARGS(NEEDS_KEYCODE_HANDLERS, ||)
 ZMK_SUBSCRIPTION(processor_aml, zmk_keycode_state_changed);
@@ -349,11 +344,8 @@ static const struct zmk_input_processor_driver_api aml_driver_api = {
 /* Device Instantiation (Central / Peripheral 共通) */
 #define AML_INST(n)                                                                                \
     static struct aml_data processor_aml_data_##n = {};                                            \
-    static const uint16_t excluded_positions_##n[] = DT_INST_PROP(n, excluded_positions);         \
     static const struct aml_config processor_aml_config_##n = {                                    \
         .require_prior_idle_ms = DT_INST_PROP_OR(n, require_prior_idle_ms, 0),                    \
-        .excluded_positions = excluded_positions_##n,                                             \
-        .num_positions = DT_INST_PROP_LEN(n, excluded_positions),                                 \
     };                                                                                             \
     DEVICE_DT_INST_DEFINE(n, aml_init, NULL, &processor_aml_data_##n,                             \
                           &processor_aml_config_##n, POST_KERNEL,                                  \
