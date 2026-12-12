@@ -1,7 +1,7 @@
-name: Build custom Rev4 firmware
+name: Build Rev4 BLE diagnostics firmware
 on:
   push:
-    branches: [custom_rev4]
+    branches: [debug_ble_rev4]
   workflow_dispatch:
 
 permissions:
@@ -10,3 +10,6 @@ permissions:
 jobs:
   build:
     uses: zmkfirmware/zmk/.github/workflows/build-user-config.yml@main
+    with:
+      build_matrix_path: build-debug-ble.yaml
+      archive_name: firmware-debug-ble
