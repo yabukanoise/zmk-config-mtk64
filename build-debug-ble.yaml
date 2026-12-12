@@ -1,0 +1,13 @@
+# BLE pairing diagnosis: right central only, no reset image.
+---
+include:
+  - board: xiao_ble//zmk
+    shield: mtk64_R rgbled_adapter
+    # USB CDC ACM console; keep Studio BLE and saved keymap support.
+    snippet: zmk-usb-logging
+    cmake-args: >-
+      -DCONFIG_ZMK_STUDIO=y
+      -DCONFIG_ZMK_STUDIO_TRANSPORT_UART=n
+      -DCONFIG_ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS=1
+      -DCONFIG_ZMK_LOGGING_MINIMAL=n
+    artifact-name: mtk64_R_debug
